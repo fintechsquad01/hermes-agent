@@ -376,6 +376,15 @@ if _config_path.exists():
             _redact = _security_cfg.get("redact_secrets")
             if _redact is not None:
                 os.environ["HERMES_REDACT_SECRETS"] = str(_redact).lower()
+        # Privacy settings — bridge privacy.redact_pii → HERMES_REDACT_PII so
+        # the log/output PII scrubber (agent.redact) honors config.yaml. The
+        # gateway already reads privacy.redact_pii per-message for context-prompt
+        # ID hashing; this additionally gates PII scrubbing in logs/output.
+        _privacy_cfg = _cfg.get("privacy", {})
+        if isinstance(_privacy_cfg, dict):
+            _redact_pii = _privacy_cfg.get("redact_pii")
+            if _redact_pii is not None and "HERMES_REDACT_PII" not in os.environ:
+                os.environ["HERMES_REDACT_PII"] = str(_redact_pii).lower()
     except Exception:
         pass  # Non-fatal; gateway can still run with .env values
 

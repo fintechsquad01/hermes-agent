@@ -594,6 +594,14 @@ def load_cli_config() -> Dict[str, Any]:
         if redact is not None:
             os.environ["HERMES_REDACT_SECRETS"] = str(redact).lower()
 
+    # Privacy settings — bridge privacy.redact_pii → HERMES_REDACT_PII so the
+    # log/output PII scrubber (agent.redact) honors config.yaml.
+    privacy_config = defaults.get("privacy", {})
+    if isinstance(privacy_config, dict):
+        redact_pii = privacy_config.get("redact_pii")
+        if redact_pii is not None and "HERMES_REDACT_PII" not in os.environ:
+            os.environ["HERMES_REDACT_PII"] = str(redact_pii).lower()
+
     return defaults
 
 # Load configuration at module startup

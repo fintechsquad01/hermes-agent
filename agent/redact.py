@@ -63,6 +63,14 @@ _SENSITIVE_BODY_KEYS = frozenset({
 # in ~/.hermes/.env.
 _REDACT_ENABLED = os.getenv("HERMES_REDACT_SECRETS", "").lower() in ("1", "true", "yes", "on")
 
+# Opt-in PII scrubbing for log files and tool/command output. Separate from
+# secret redaction so users can keep one without the other. Bridged from
+# `privacy.redact_pii: true` in config.yaml (see hermes_cli/main.py,
+# cli.py, gateway/run.py) or set `HERMES_REDACT_PII=true` in ~/.hermes/.env.
+# OFF by default — emails/IPs in tool output are often needed verbatim.
+# Snapshotted at import time for the same reason as _REDACT_ENABLED above.
+_REDACT_PII_ENABLED = os.getenv("HERMES_REDACT_PII", "").lower() in ("1", "true", "yes", "on")
+
 # Known API key prefixes -- match the prefix + contiguous token chars
 _PREFIX_PATTERNS = [
     r"sk-[A-Za-z0-9_-]{10,}",           # OpenAI / OpenRouter / Anthropic (sk-ant-*)
@@ -182,6 +190,91 @@ _FORM_BODY_RE = re.compile(
 _PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(" + "|".join(_PREFIX_PATTERNS) + r")(?![A-Za-z0-9_-])"
 )
+
+# ---------------------------------------------------------------------------
+# PII patterns (opt-in via HERMES_REDACT_PII / privacy.redact_pii)
+# ---------------------------------------------------------------------------
+
+# Email addresses — mask the local part, keep the domain for debuggability.
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+)
+
+# US Social Security numbers: NNN-NN-NNNN (dashes required to avoid matching
+# arbitrary 9-digit identifiers).
+_SSN_RE = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+
+# Credit-card candidates: 13–19 digits, optionally split by single spaces or
+# dashes. Validated with the Luhn checksum before masking to cut false
+# positives (long IDs, order numbers, etc. rarely pass Luhn).
+_CREDIT_CARD_RE = re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")
+
+# IPv4 addresses. Octet range is validated in the substitution callback.
+_IPV4_RE = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
+
+
+def _luhn_valid(digits: str) -> bool:
+    """Return True if ``digits`` (a bare numeric string) passes the Luhn check."""
+    total = 0
+    parity = len(digits) % 2
+    for i, ch in enumerate(digits):
+        d = ord(ch) - 48
+        if i % 2 == parity:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _redact_email(m: re.Match) -> str:
+    local, domain = m.group(1), m.group(2)
+    masked_local = (local[0] + "***") if len(local) > 1 else "***"
+    return f"{masked_local}@{domain}"
+
+
+def _redact_credit_card(m: re.Match) -> str:
+    raw = m.group(0)
+    digits = re.sub(r"[ -]", "", raw)
+    if not (13 <= len(digits) <= 19) or not _luhn_valid(digits):
+        return raw  # not a plausible card number — leave untouched
+    return "****-****-****-" + digits[-4:]
+
+
+def _redact_ipv4(m: re.Match) -> str:
+    octets = [m.group(i) for i in range(1, 5)]
+    if any(int(o) > 255 for o in octets):
+        return m.group(0)  # not a valid IPv4 — leave untouched
+    # Preserve loopback / unspecified addresses — not personally identifying
+    # and frequently load-bearing in logs (127.0.0.1, 0.0.0.0).
+    if octets[0] in ("127", "0"):
+        return m.group(0)
+    return f"{octets[0]}.{octets[1]}.***.***"
+
+
+def redact_pii_text(text: str) -> str:
+    """Mask common PII (emails, SSNs, credit cards, public IPv4s) in ``text``.
+
+    Independent of secret redaction. Returns ``text`` unchanged unless PII
+    scrubbing is enabled (``HERMES_REDACT_PII`` / ``privacy.redact_pii``).
+    Safe to call on any string.
+    """
+    if text is None:
+        return None
+    if not isinstance(text, str):
+        text = str(text)
+    if not text or not _REDACT_PII_ENABLED:
+        return text
+    return _apply_pii_patterns(text)
+
+
+def _apply_pii_patterns(text: str) -> str:
+    """Run the PII regex passes. Caller is responsible for the enable gate."""
+    text = _EMAIL_RE.sub(_redact_email, text)
+    text = _SSN_RE.sub("***-**-****", text)
+    text = _CREDIT_CARD_RE.sub(_redact_credit_card, text)
+    text = _IPV4_RE.sub(_redact_ipv4, text)
+    return text
 
 
 def mask_secret(
@@ -309,7 +402,12 @@ def redact_sensitive_text(text: str) -> str:
     """Apply all redaction patterns to a block of text.
 
     Safe to call on any string -- non-matching text passes through unchanged.
-    Disabled by default — enable via security.redact_secrets: true in config.yaml.
+    Both passes are disabled by default:
+      * secrets — enable via security.redact_secrets: true in config.yaml
+        (HERMES_REDACT_SECRETS).
+      * PII (emails, SSNs, cards, public IPv4s) — enable via
+        privacy.redact_pii: true (HERMES_REDACT_PII).
+    The two gate independently; either, both, or neither may be active.
     """
     if text is None:
         return None
@@ -317,8 +415,11 @@ def redact_sensitive_text(text: str) -> str:
         text = str(text)
     if not text:
         return text
-    if not _REDACT_ENABLED:
+    if not (_REDACT_ENABLED or _REDACT_PII_ENABLED):
         return text
+    if not _REDACT_ENABLED:
+        # PII-only mode: skip the secret passes entirely.
+        return _apply_pii_patterns(text)
 
     # Known prefixes (sk-, ghp_, etc.)
     text = _PREFIX_RE.sub(lambda m: _mask_token(m.group(1)), text)
@@ -377,6 +478,10 @@ def redact_sensitive_text(text: str) -> str:
             return phone[:2] + "****" + phone[-2:]
         return phone[:4] + "****" + phone[-4:]
     text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)
+
+    # PII pass (emails, SSNs, cards, public IPv4s) when also enabled.
+    if _REDACT_PII_ENABLED:
+        text = _apply_pii_patterns(text)
 
     return text
 

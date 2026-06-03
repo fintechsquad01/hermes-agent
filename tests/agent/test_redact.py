@@ -511,3 +511,76 @@ class TestFormBodyRedaction:
         text = "first=1\nsecond=2"
         # Should pass through (still subject to other redactors)
         assert "first=1" in redact_sensitive_text(text)
+
+
+class TestPiiRedaction:
+    """PII scrubbing (emails, SSNs, credit cards, public IPv4s).
+
+    Gated by HERMES_REDACT_PII / privacy.redact_pii, independent of secret
+    redaction. These tests enable the PII flag explicitly.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _enable_pii(self, monkeypatch):
+        monkeypatch.setattr("agent.redact._REDACT_PII_ENABLED", True)
+
+    def test_email_local_part_masked(self):
+        result = redact_sensitive_text("Contact alice.smith@example.com please")
+        assert "alice.smith" not in result
+        assert "@example.com" in result  # domain preserved for debuggability
+        assert "a***@example.com" in result
+
+    def test_single_char_local_part(self):
+        result = redact_sensitive_text("a@example.com")
+        assert "***@example.com" in result
+
+    def test_ssn_masked(self):
+        result = redact_sensitive_text("SSN: 123-45-6789")
+        assert "123-45-6789" not in result
+        assert "***-**-****" in result
+
+    def test_credit_card_luhn_valid_masked(self):
+        # 4111 1111 1111 1111 is a Luhn-valid Visa test number.
+        result = redact_sensitive_text("card 4111 1111 1111 1111 on file")
+        assert "4111 1111 1111 1111" not in result
+        assert result.strip().endswith("1111 on file")
+        assert "1111" in result  # last 4 preserved
+
+    def test_credit_card_luhn_invalid_untouched(self):
+        # A 16-digit number that fails Luhn must NOT be masked.
+        text = "order 1234567812345678 confirmed"
+        result = redact_sensitive_text(text)
+        assert "1234567812345678" in result
+
+    def test_public_ipv4_masked(self):
+        result = redact_sensitive_text("client 203.0.113.42 connected")
+        assert "203.0.113.42" not in result
+        assert "203.0.***.***" in result
+
+    def test_loopback_ipv4_preserved(self):
+        result = redact_sensitive_text("bound to 127.0.0.1:8080")
+        assert "127.0.0.1" in result
+
+    def test_invalid_octet_untouched(self):
+        result = redact_sensitive_text("version 999.0.0.1 build")
+        assert "999.0.0.1" in result
+
+    def test_pii_only_mode_without_secrets(self, monkeypatch):
+        """PII redaction works even when secret redaction is disabled."""
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        result = redact_sensitive_text("email bob@example.com here")
+        assert "bob@example.com" not in result
+        assert "b***@example.com" in result
+
+    def test_disabled_pii_passes_through(self, monkeypatch):
+        """With both flags off, PII is untouched."""
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+        monkeypatch.setattr("agent.redact._REDACT_PII_ENABLED", False)
+        text = "email bob@example.com ssn 123-45-6789"
+        assert redact_sensitive_text(text) == text
+
+    def test_redact_pii_text_helper_respects_flag(self, monkeypatch):
+        from agent.redact import redact_pii_text
+        assert "a***@x.com" in redact_pii_text("a.b@x.com")
+        monkeypatch.setattr("agent.redact._REDACT_PII_ENABLED", False)
+        assert redact_pii_text("a.b@x.com") == "a.b@x.com"

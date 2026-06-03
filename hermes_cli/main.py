@@ -173,17 +173,25 @@ load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
 # the setup_logging() call below imports agent.redact, which reads the env var
 # exactly once. Env var in .env still wins — this is config.yaml fallback only.
 try:
-    if "HERMES_REDACT_SECRETS" not in os.environ:
+    if "HERMES_REDACT_SECRETS" not in os.environ or "HERMES_REDACT_PII" not in os.environ:
         import yaml as _yaml_early
         _cfg_path = get_hermes_home() / "config.yaml"
         if _cfg_path.exists():
             with open(_cfg_path, encoding="utf-8") as _f:
-                _early_sec_cfg = (_yaml_early.safe_load(_f) or {}).get("security", {})
-            if isinstance(_early_sec_cfg, dict):
+                _early_full_cfg = _yaml_early.safe_load(_f) or {}
+            _early_sec_cfg = _early_full_cfg.get("security", {})
+            if isinstance(_early_sec_cfg, dict) and "HERMES_REDACT_SECRETS" not in os.environ:
                 _early_redact = _early_sec_cfg.get("redact_secrets")
                 if _early_redact is not None:
                     os.environ["HERMES_REDACT_SECRETS"] = str(_early_redact).lower()
-            del _early_sec_cfg
+            # Bridge privacy.redact_pii → HERMES_REDACT_PII so log/output PII
+            # scrubbing (agent.redact) honors the config.yaml toggle too.
+            _early_priv_cfg = _early_full_cfg.get("privacy", {})
+            if isinstance(_early_priv_cfg, dict) and "HERMES_REDACT_PII" not in os.environ:
+                _early_pii = _early_priv_cfg.get("redact_pii")
+                if _early_pii is not None:
+                    os.environ["HERMES_REDACT_PII"] = str(_early_pii).lower()
+            del _early_full_cfg
         del _cfg_path
 except Exception:
     pass  # best-effort — redaction stays at default (enabled) on config errors

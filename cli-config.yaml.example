@@ -962,11 +962,17 @@ display:
 # Privacy
 # =============================================================================
 # privacy:
-#   # Redact PII from the LLM context prompt.
-#   # When true, phone numbers are stripped and user/chat IDs are replaced
-#   # with deterministic hashes before being sent to the model.
+#   # Redact PII from the LLM context prompt AND from log files / tool output.
+#   # When true:
+#   #   * (gateway) phone numbers are stripped and user/chat IDs are replaced
+#   #     with deterministic hashes before being sent to the model;
+#   #   * (everywhere) emails, US SSNs, Luhn-valid credit-card numbers, and
+#   #     public IPv4 addresses are masked in agent.log, verbose output, and
+#   #     captured tool/command output before being persisted.
 #   # Names and usernames are NOT affected (user-chosen, publicly visible).
+#   # Loopback/unspecified IPs (127.0.0.1, 0.0.0.0) are preserved.
 #   # Routing/delivery still uses the original values internally.
+#   # Equivalent env var: HERMES_REDACT_PII=true in ~/.hermes/.env.
 #   redact_pii: false
 
 # =============================================================================
